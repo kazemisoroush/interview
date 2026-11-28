@@ -623,7 +623,8 @@ const arm = async () => {
       const t = e.results[i][0].transcript.trim();
       if (!e.results[i].isFinal) { interim = t; continue; }
       // A segment belongs to whoever most of the frames since the last segment belong to.
-      const by = candidateHz ? majority(votes) : 'interviewer';
+      // While his pitch is being learned the screen asks him to talk, so the speech is his.
+      const by = candidateHz ? majority(votes) : tagging ? 'candidate' : 'interviewer';
       votes = [];
       // A switch ends the utterance at once, so her question is sent the moment he
       // starts answering instead of GAP later, and his answer is never glued onto it.
