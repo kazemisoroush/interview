@@ -119,9 +119,66 @@ const OURS = location.hostname !== 'kazemisoroush.github.io';
 
 // Silence that means "they stopped talking", not merely "they drew breath". This has
 // to sit above a natural speaking pause: below it, one question flushes two or three
-// times, and every flush aborts and erases the answer the last one was still drawing.
+// times, and every fragment is sent as its own question with its own card. A speaker
+// switch from her to him flushes at once, so this only decides when she has stopped.
 // ponytail: one fixed timing, make it adapt to the speaker only if real interviews need it
 const GAP = 1400;
+
+// The transcript lines sent with each question, so the model can build on his earlier
+// answers. More costs tokens and time to the first bullet; fewer forgets the thread.
+const HISTORY_LINES = 10;
+
+// One transcript line is cut to this many characters. A recogniser that never heard a
+// pause can hand over a whole monologue, and the prompt must stay small and bounded.
+const MAX_LINE_CHARS = 2000;
+
+// Speaker tagging guesses who is talking from pitch, because the speech API says nothing
+// about the speaker. Every number below is a guess until a real interview tunes it.
+
+// How often the pitch of the microphone is sampled. Each sample is one vote towards who
+// said the next recognised segment. Faster costs battery; slower gives short segments no votes.
+const FRAME_MS = 100;
+
+// Loudness (RMS of the samples, 0 to 1) below which a frame is silence or room noise and
+// gets no vote. Too high and quiet speech is ignored; too low and the laptop fan votes.
+const VOICED_RMS = 0.01;
+
+// The pitch range searched, covering low male to high female speaking voices. Wider
+// widens the room for octave mistakes; narrower misses real voices at the edges.
+const MIN_PITCH_HZ = 70;
+const MAX_PITCH_HZ = 400;
+
+// How self-similar a frame must be (normalised autocorrelation, 0 to 1) to count as a
+// voice with a pitch at all. Below it the frame is noise or a consonant and gets no vote.
+const PITCH_CLARITY = 0.6;
+
+// A peak within this share of the best one wins if its lag is shorter. Without it a clean
+// voice can report half its real pitch, because every whole period correlates as well.
+const OCTAVE_SHARE = 0.9;
+
+// Voiced audio of his own voice needed to learn his pitch: a name and a role, roughly.
+// Shorter learns from too little speech; longer makes him talk before the interview starts.
+const CALIBRATION_MS = 3000;
+const CALIBRATION_FRAMES = CALIBRATION_MS / FRAME_MS;
+
+// If his pitch is not learned by now, speaker tagging is switched off rather than leave
+// the prompt on screen forever. Covers a silent analyser and a candidate who never spoke.
+const CALIBRATION_TIMEOUT_MS = 20000;
+
+// A frame within this share of his learned pitch is him. Speech moves around its median,
+// so too tight drops his own frames; too loose starts claiming hers.
+const CANDIDATE_TOLERANCE = 0.25;
+
+// A frame this many times his pitch or higher is her. She is confirmed higher-pitched.
+// Frames between the two bands vote for nobody, since a wrong vote costs more than none.
+const INTERVIEWER_RATIO = 1.35;
+
+const CALIBRATE_PROMPT = 'Say your name and current role';
+
+// The two speakers, as the backend accepts them, with the label the model reads.
+const SPEAKER = { interviewer: 'Interviewer', candidate: 'Candidate' };
+// The label he reads in the heard line.
+const SPEAKER_NAME = { interviewer: 'Her', candidate: 'You' };
 
 const $ = id => document.getElementById(id);
 const out = $('out'), heard = $('heard');
@@ -159,6 +216,64 @@ const verdict = t => {
   return /^skip\b/.test(s) ? 'skip' : 'show';
 };
 
+// The fundamental frequency of one frame in Hz, or null when it is silence or noise.
+const pitch = (samples, sampleRate) => {
+  let energy = 0;
+  for (const sample of samples) energy += sample * sample;
+  if (Math.sqrt(energy / samples.length) < VOICED_RMS) return null;
+  const minLag = Math.floor(sampleRate / MAX_PITCH_HZ);
+  const maxLag = Math.min(Math.ceil(sampleRate / MIN_PITCH_HZ), samples.length - 2);
+  const correlation = [];
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let product = 0, head = 0, tail = 0;
+    for (let i = 0; i + lag < samples.length; i++) {
+      product += samples[i] * samples[i + lag];
+      head += samples[i] * samples[i];
+      tail += samples[i + lag] * samples[i + lag];
+    }
+    correlation.push(product / (Math.sqrt(head * tail) || 1));
+  }
+  const best = Math.max(...correlation);
+  if (best < PITCH_CLARITY) return null;
+  const peak = correlation.findIndex((value, k) => value >= best * OCTAVE_SHARE
+    && value >= (correlation[k - 1] ?? -1) && value >= (correlation[k + 1] ?? -1));
+  return sampleRate / (minLag + peak);
+};
+
+const median = values => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+// Who one frame's pitch belongs to, against his learned median, or null when unclear.
+const speakerOfFrame = (hz, candidateHz) =>
+  Math.abs(hz / candidateHz - 1) <= CANDIDATE_TOLERANCE ? 'candidate'
+  : hz >= candidateHz * INTERVIEWER_RATIO ? 'interviewer'
+  : null;
+
+// A tie or no votes at all counts as her: a missed question costs more than one the
+// model answers SKIP to, and it is how the app behaved before it could tell them apart.
+const majority = votes => {
+  const candidate = votes.filter(vote => vote === 'candidate').length;
+  const interviewer = votes.filter(vote => vote === 'interviewer').length;
+  return candidate > interviewer ? 'candidate' : 'interviewer';
+};
+
+// The backends keep an identical copy: this runs at their trust boundary too.
+const cleanHistory = history => (Array.isArray(history) ? history : [])
+  .filter(line => Object.hasOwn(SPEAKER, line?.who) && typeof line.text === 'string')
+  .slice(-HISTORY_LINES)
+  .map(line => ({ who: line.who, text: line.text.slice(0, MAX_LINE_CHARS) }));
+
+// The backends keep an identical copy, so all three paths send the model the same shape.
+const transcriptPrompt = (question, history) => [
+  'Transcript so far, with speaker labels guessed from pitch:',
+  ...history.map(line => `${SPEAKER[line.who]}: ${line.text}`),
+  '',
+  `Interviewer's latest line: ${question}`,
+].join('\n');
+
 if (location.search.includes('test')) {
   const eq = (got, want, msg) => console.assert(got === want, msg, got);
   eq(verdict(''), 'wait', 'empty is undecided');
@@ -181,6 +296,54 @@ if (location.search.includes('test')) {
   eq(u.searchParams.get('client_id'), 'cid', 'the pool client');
   eq(u.searchParams.get('redirect_uri'), 'https://app.lambda-url.us-east-1.on.aws/',
      'redirect_uri must match the registered callback exactly, encoding included');
+
+  // Arrange
+  const sampleRate = 48000;
+  const sine = (hz, amplitude) => Float32Array.from({ length: 2048 },
+    (_, i) => amplitude * Math.sin(2 * Math.PI * hz * i / sampleRate));
+  // Act
+  const low = pitch(sine(120, 0.3), sampleRate);
+  const high = pitch(sine(220, 0.3), sampleRate);
+  const quiet = pitch(sine(220, 0.001), sampleRate);
+  // Assert
+  console.assert(Math.abs(low - 120) < 3, 'a 120Hz sine reads as 120Hz', low);
+  console.assert(Math.abs(high - 220) < 3, 'a 220Hz sine reads as 220Hz, not an octave down', high);
+  eq(quiet, null, 'a frame below the voiced loudness gets no pitch');
+
+  // Arrange
+  const his = median([118, 125, 120, 300, 90]);
+  // Act and Assert
+  eq(his, 120, 'the median ignores a stray reading');
+  eq(median([100, 110, 130, 140]), 120, 'an even count takes the middle two');
+  eq(speakerOfFrame(130, his), 'candidate', 'close to his median is him');
+  eq(speakerOfFrame(95, his), 'candidate', 'a little lower is still him');
+  eq(speakerOfFrame(210, his), 'interviewer', 'clearly higher is her');
+  eq(speakerOfFrame(155, his), null, 'between the bands votes for nobody');
+  eq(speakerOfFrame(70, his), null, 'far below him is not her either');
+
+  // Arrange, Act and Assert
+  eq(majority(['candidate', 'candidate', 'interviewer']), 'candidate', 'more of his frames is him');
+  eq(majority(['candidate', 'interviewer', 'interviewer']), 'interviewer', 'more of hers is her');
+  eq(majority(['candidate', 'interviewer']), 'interviewer', 'a tie counts as her');
+  eq(majority([]), 'interviewer', 'no votes counts as her, as before tagging');
+
+  // Arrange
+  const lines = Array.from({ length: HISTORY_LINES + 3 }, (_, i) => ({ who: 'candidate', text: `line ${i}` }));
+  // Act
+  const trimmed = cleanHistory(lines);
+  const cleaned = cleanHistory([{ who: 'interviewer', text: 'x'.repeat(MAX_LINE_CHARS + 5) },
+    { who: 'boss', text: 'a' }, { who: 'candidate', text: 42 }, null, 'text', { who: 'candidate', text: 'ok', extra: 1 }]);
+  // Assert
+  eq(trimmed.length, HISTORY_LINES, 'history is capped');
+  eq(trimmed[0].text, 'line 3', 'and keeps the newest lines');
+  eq(cleaned.length, 2, 'unknown speakers, non-text and non-objects are dropped');
+  eq(cleaned[0].text.length, MAX_LINE_CHARS, 'a long line is cut');
+  eq(Object.keys(cleaned[1]).join(), 'who,text', 'only the two fields pass through');
+  eq(cleanHistory('nope').length, 0, 'a history that is not an array is empty');
+  eq(cleanHistory(undefined).length, 0, 'and so is a missing one');
+  eq(transcriptPrompt('Why AWS?', [{ who: 'candidate', text: 'I am Soroush' }]),
+     "Transcript so far, with speaker labels guessed from pitch:\nCandidate: I am Soroush\n\nInterviewer's latest line: Why AWS?",
+     'the prompt is the labelled transcript, then her latest line');
   console.log('tests done');
 }
 
@@ -234,44 +397,56 @@ const systemPrompt = async () => system ??= [{
   cache_control: { type: 'ephemeral' },
   text: `You are Soroush Kazemi in a live job interview. Answer in his voice, first person.
 
-You are given raw speech from the interviewer's microphone. Most of it is not a
-question: small talk, their own war stories, thinking aloud, the tail of the last
-answer. If the utterance is not a question or a prompt aimed at the candidate,
-reply with exactly SKIP and nothing else.
+You are given a transcript from one microphone that hears both sides of the room,
+then the interviewer's latest line. The Interviewer and Candidate labels are guessed
+from voice pitch and may be wrong, and the latest interviewer line may contain the
+candidate's own words. Answer only the interviewer's latest question. Use the
+candidate's earlier answers as context: build on them, never repeat them.
+
+Most of what the interviewer says is not a question: small talk, their own war
+stories, thinking aloud, the tail of the last answer. If the latest line is not a
+question or a prompt aimed at the candidate, reply with exactly SKIP and nothing else.
 
 Rules:
-- Short scannable bullet hints, not paragraphs. Max 5 bullets, one line each.
-- Concrete: name the tech, the scale, the outcome. No filler, no preamble, no "great question".
+- 2 to 3 bullets. Each is a sentence starter he can say aloud word for word, then finish himself.
+- Each bullet is 6 to 12 words, first person, plain spoken English. Not full paragraphs, not vague one-word prompts.
+- Put the one concrete fact in a bullet (the tech, the number or the outcome) in **bold**.
+- No filler, no preamble, no "great question".
 - If it is a behavioural question, shape the bullets as situation / what I did / result.
 - Only claim what the résumé supports.
+
+Example. Question: "Tell me about a time you cut costs."
+- At Macquarie I led the move off on-prem storage to **AWS FSx**...
+- That saved **tens of thousands a month**, and the bigger win was...
+- What I'd do again is...
 
 His résumé:
 ${await fetch(RESUME_URL).then(r => r.text())}`
 }];
 
 // --- ask claude ---
-let inflight, live;   // live = the card whose answer is still streaming
 
-async function ask(q) {
-  inflight?.abort();
-  live?.remove();            // a superseded half-answer is noise, not history
-  live = null;
-  const ctl = inflight = new AbortController();
+// A new question never supersedes an earlier answer: nothing is aborted or removed for
+// it. An answer still streaming when the next question arrives keeps streaming to the
+// end in its own card, which the newer card pushes down, so a hint being read stays put.
+let asking = 0;   // answers in flight, so the busy bar stays until the last one lands
+
+async function ask(q, history) {
+  const ctl = new AbortController();
+  asking++;
   document.body.classList.add('busy');
 
-  // The card is created on the first real token, never up front: an utterance the
-  // model rules a non-question must leave no trace on screen.
-  let card = null, body = null;
-  const show = () => {
-    if (card) return;
-    card = document.createElement('div');
-    card.className = 'card';
-    card.innerHTML = '<h2></h2><div></div>';
-    card.querySelector('h2').textContent = q;
-    out.prepend(card);
-    body = card.querySelector('div');
-    live = card;
-  };
+  // The card holds its place from the moment the question is asked, so cards stay in
+  // question order however the answers race, but it stays hidden until the first real
+  // token: an utterance the model rules a non-question must leave no trace on screen.
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.hidden = true;
+  card.innerHTML = '<h2></h2><div></div>';
+  card.querySelector('h2').textContent = q;
+  out.prepend(card);
+  const body = card.querySelector('div');
+  const show = () => { card.hidden = false; };
 
   const send = fast => fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -290,7 +465,7 @@ async function ask(q) {
       output_config: { effort: 'low' },
       ...(fast && { speed: 'fast' }),
       system: system,
-      messages: [{ role: 'user', content: q }]
+      messages: [{ role: 'user', content: transcriptPrompt(q, history) }]
     })
   });
 
@@ -300,7 +475,7 @@ async function ask(q) {
       res = await fetch('/ask', {
         method: 'POST', signal: ctl.signal,
         headers: { Authorization: `Bearer ${token()}` },
-        body: JSON.stringify({ q })
+        body: JSON.stringify({ q, history })
       });
       if (res.status === 401) return gate();
     } else {
@@ -315,9 +490,7 @@ async function ask(q) {
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     for (;;) {
       const { value, done } = await reader.read();
-      // Released here rather than in `finally`: between this break and `finally` there
-      // is an await, and a question arriving in that gap would erase a finished answer.
-      if (done) { if (live === card) live = null; break; }
+      if (done) break;
       if (OURS) {
         text += value;                        // our backend streams plain text
       } else {
@@ -343,8 +516,8 @@ async function ask(q) {
     show();
     body.innerHTML = `<p class="err">${esc(e.message)}</p>`;
   } finally {
-    if (live === card) live = null;
-    if (ctl === inflight) document.body.classList.remove('busy');
+    if (card.hidden) card.remove();   // SKIP, a refused sign-in, or an empty answer
+    if (--asking === 0) document.body.classList.remove('busy');
   }
 }
 
@@ -357,20 +530,85 @@ const render = t => t.split('\n').filter(l => l.trim()).map(l => {
 
 // --- listening ---
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec, said = '', timer, wake, dead = false;
+let rec, said = '', saidBy = 'interviewer', timer, wake, dead = false;
 
-// One atomic utterance: everything heard since the interviewer last stopped for GAP.
+// The labelled lines sent as context with each question, newest last.
+const transcript = [];
+
+// Speaker tagging. candidateHz is his learned median pitch, null until learned or when
+// tagging is off; votes are the frame labels since the last recognised segment.
+let tagging = null, candidateHz = null, votes = [];
+const calibration = [];
+
+// The analyser's frame length in samples: about 43ms at 48kHz, which holds three periods
+// of the lowest pitch searched. Shorter cannot see a low voice; longer blurs a switch.
+const FRAME_SAMPLES = 2048;
+
+// One atomic utterance: everything one speaker said since they last stopped for GAP,
+// or until the other speaker took over.
 const flush = () => {
   const t = said.trim();
   said = '';
   if (t.split(/\s+/).filter(Boolean).length < 3) return;   // "mm hmm", "right", "okay"
-  ask(t);
+  // His own words never call Claude on their own; they are context for her next question.
+  if (saidBy === 'interviewer') ask(t, cleanHistory(transcript));
+  transcript.push({ who: saidBy, text: t });
+  transcript.splice(0, transcript.length - HISTORY_LINES);
+};
+
+// Back to how the app behaved before tagging: every line counts as hers. The speech
+// recogniser keeps running, so the microphone is never left dead.
+const untag = reason => {
+  if (!tagging) return;
+  clearInterval(tagging.sampler);
+  tagging.stream?.getTracks().forEach(track => track.stop());
+  tagging.audio.close().catch(() => {});
+  tagging = null;
+  candidateHz = null;
+  votes = [];
+  if (reason) heard.textContent = `speaker tagging is off (${reason}), so every line counts as her question`;
+};
+
+// Pitch needs its own stream on the microphone, because the speech API hands out no audio.
+const tag = async audio => {
+  tagging = { audio };
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (tagging?.audio !== audio) return stream.getTracks().forEach(track => track.stop());
+    tagging.stream = stream;
+    const analyser = audio.createAnalyser();
+    analyser.fftSize = FRAME_SAMPLES;
+    audio.createMediaStreamSource(stream).connect(analyser);
+    const frame = new Float32Array(FRAME_SAMPLES);
+    tagging.sampler = setInterval(() => {
+      analyser.getFloatTimeDomainData(frame);
+      const hz = pitch(frame, audio.sampleRate);
+      if (hz === null) return;
+      if (candidateHz) {
+        const vote = speakerOfFrame(hz, candidateHz);
+        if (vote) votes.push(vote);
+        return;
+      }
+      calibration.push(hz);
+      if (calibration.length < CALIBRATION_FRAMES) return;
+      candidateHz = median(calibration);
+      heard.textContent = 'listening';
+    }, FRAME_MS);
+    heard.textContent = CALIBRATE_PROMPT;
+    setTimeout(() => { if (!candidateHz) untag('your voice was not heard long enough to learn its pitch'); },
+               CALIBRATION_TIMEOUT_MS);
+  } catch (e) {
+    untag(`the microphone could not be opened for pitch: ${e.message}`);
+  }
 };
 
 // Browsers only open the microphone after a user gesture, so the page itself is
 // the button. This is the one and only tap the app ever needs.
 const arm = async () => {
   if (!SR) return heard.innerHTML = '<span class="err">no speech recognition in this browser — use Chrome or Safari</span>';
+  // Made before any await, while the tap still counts as a gesture: after it, Safari
+  // starts the AudioContext suspended and the pitch analyser only ever reads silence.
+  const audio = window.AudioContext ? new AudioContext() : null;
   // Both '?.' matter: without the second, a browser with no wakeLock evaluates
   // undefined.catch, and the TypeError kills arm() before the microphone ever opens.
   wake = await navigator.wakeLock?.request('screen')?.catch(() => null);
@@ -383,9 +621,21 @@ const arm = async () => {
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const t = e.results[i][0].transcript.trim();
-      if (e.results[i].isFinal) said += (said ? ' ' : '') + t; else interim = t;
+      if (!e.results[i].isFinal) { interim = t; continue; }
+      // A segment belongs to whoever most of the frames since the last segment belong to.
+      const by = candidateHz ? majority(votes) : 'interviewer';
+      votes = [];
+      // A switch ends the utterance at once, so her question is sent the moment he
+      // starts answering instead of GAP later, and his answer is never glued onto it.
+      if (said && by !== saidBy) flush();
+      saidBy = by;
+      said += (said ? ' ' : '') + t;
     }
-    heard.textContent = (said + ' ' + interim).trim() || 'listening';
+    const text = (said + ' ' + interim).trim();
+    heard.textContent = tagging && !candidateHz ? `${CALIBRATE_PROMPT}${text && ': ' + text}`
+      : !text ? 'listening'
+      : candidateHz ? `${SPEAKER_NAME[said ? saidBy : majority(votes)]}: ${text}`
+      : text;
     heard.scrollTop = heard.scrollHeight;   // the newest words, not the first ones
     clearTimeout(timer);            // still talking, so the utterance has not ended
     timer = setTimeout(flush, GAP);
@@ -406,6 +656,7 @@ const arm = async () => {
 
   const giveUp = why => {
     dead = true;
+    untag();
     heard.innerHTML = `<span class="err">${why}</span>`;
   };
 
@@ -414,11 +665,19 @@ const arm = async () => {
   rec.onerror = e => {
     lastError = e.error;
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') giveUp(why(e.error));
+    // iOS may refuse to share the microphone between the recogniser and the pitch stream.
+    else if (e.error === 'audio-capture') untag('the speech service lost the microphone to it');
   };
 
   rec.onend = () => {
     if (dead) return;
     stillborn = nextStillborn(Date.now() - startedAt, stillborn);
+    // The pitch stream is the newest thing holding the microphone, so it goes first and
+    // listening gets a fresh set of tries before the app gives up on the microphone.
+    if (stillborn > GIVE_UP_AFTER && tagging) {
+      untag('the speech service kept stopping with it on');
+      stillborn = 0;
+    }
     if (stillborn > GIVE_UP_AFTER)
       return giveUp(why(lastError));
     setTimeout(listen, stillborn * 300);   // 0ms while healthy, backing off when not
@@ -426,6 +685,8 @@ const arm = async () => {
 
   listen();
   heard.textContent = 'listening';
+  if (audio && navigator.mediaDevices?.getUserMedia) tag(audio);
+  else heard.textContent = 'speaker tagging is off (no audio access in this browser), so every line counts as her question';
 };
 
 addEventListener('pointerdown', arm, { once: true });

@@ -12,6 +12,30 @@ import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-sec
 import { CognitoIdentityProviderClient, ListUserPoolClientsCommand } from '@aws-sdk/client-cognito-identity-provider';
 
 const RESUME_URL = 'https://kazemisoroush.github.io/resume/resume.txt';
+
+// The transcript lines accepted with each question. Matches the page's HISTORY_LINES.
+const HISTORY_LINES = 10;
+
+// One transcript line is cut to this many characters, so a caller cannot grow the prompt
+// without bound. Matches the page's MAX_LINE_CHARS.
+const MAX_LINE_CHARS = 2000;
+
+// The two speakers a transcript line may name, with the label the model reads.
+const SPEAKER = { interviewer: 'Interviewer', candidate: 'Candidate' };
+
+// The page keeps an identical copy: this is the trust boundary, so anything else is dropped.
+const cleanHistory = history => (Array.isArray(history) ? history : [])
+  .filter(line => Object.hasOwn(SPEAKER, line?.who) && typeof line.text === 'string')
+  .slice(-HISTORY_LINES)
+  .map(line => ({ who: line.who, text: line.text.slice(0, MAX_LINE_CHARS) }));
+
+// The page keeps an identical copy, so all three paths send the model the same shape.
+const transcriptPrompt = (question, history) => [
+  'Transcript so far, with speaker labels guessed from pitch:',
+  ...history.map(line => `${SPEAKER[line.who]}: ${line.text}`),
+  '',
+  `Interviewer's latest line: ${question}`,
+].join('\n');
 const HOME = '/tmp/home';   // the only writable path on Lambda; the CLI wants a config dir
 
 // The name the stack gives the pool client. Looked up rather than passed in, because a
@@ -86,17 +110,29 @@ function boot() {
       ),
       system: `You are Soroush Kazemi in a live job interview. Answer in his voice, first person.
 
-You are given raw speech from the interviewer's microphone. Most of it is not a
-question: small talk, their own war stories, thinking aloud, the tail of the last
-answer. If the utterance is not a question or a prompt aimed at the candidate,
-reply with exactly SKIP and nothing else.
+You are given a transcript from one microphone that hears both sides of the room,
+then the interviewer's latest line. The Interviewer and Candidate labels are guessed
+from voice pitch and may be wrong, and the latest interviewer line may contain the
+candidate's own words. Answer only the interviewer's latest question. Use the
+candidate's earlier answers as context: build on them, never repeat them.
+
+Most of what the interviewer says is not a question: small talk, their own war
+stories, thinking aloud, the tail of the last answer. If the latest line is not a
+question or a prompt aimed at the candidate, reply with exactly SKIP and nothing else.
 
 Rules:
-- Short scannable bullet hints, not paragraphs. Max 5 bullets, one line each.
-- Concrete: name the tech, the scale, the outcome. No filler, no preamble, no "great question".
+- 2 to 3 bullets. Each is a sentence starter he can say aloud word for word, then finish himself.
+- Each bullet is 6 to 12 words, first person, plain spoken English. Not full paragraphs, not vague one-word prompts.
+- Put the one concrete fact in a bullet (the tech, the number or the outcome) in **bold**.
+- No filler, no preamble, no "great question".
 - If it is a behavioural question, shape the bullets as situation / what I did / result.
 - Only claim what the resume supports.
 - Never use tools. Answer straight from the resume below.
+
+Example. Question: "Tell me about a time you cut costs."
+- At Macquarie I led the move off on-prem storage to **AWS FSx**...
+- That saved **tens of thousands a month**, and the bigger win was...
+- What I'd do again is...
 
 His resume:
 ${resume}`
@@ -196,13 +232,13 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
     body = JSON.parse(raw ?? '{}');
   } catch { /* falls through to the 400 below */ }
 
-  if (!body.q) {
+  if (typeof body?.q !== 'string' || !body.q.trim()) {
     const out = reply(400, 'text/plain; charset=utf-8');
     out.write('no question');
     return out.end();
   }
 
   const out = reply(200, 'text/plain; charset=utf-8');
-  await answer(body.q, system, out);
+  await answer(transcriptPrompt(body.q, cleanHistory(body.history)), system, out);
   out.end();
 });
