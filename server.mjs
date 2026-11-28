@@ -16,8 +16,8 @@ const RESUME_URL = 'https://kazemisoroush.github.io/resume/resume.txt';
 // The transcript lines accepted with each question. Matches the page's HISTORY_LINES.
 const HISTORY_LINES = 10;
 
-// One transcript line is cut to this many characters, so a caller cannot grow the prompt
-// without bound. Matches the page's MAX_LINE_CHARS.
+// Each transcript line and the latest question are cut to this many characters, so a
+// caller cannot grow the prompt without bound. Matches the page's MAX_LINE_CHARS.
 const MAX_LINE_CHARS = 2000;
 
 // The two speakers a transcript line may name, with the label the model reads.
@@ -34,7 +34,7 @@ const transcriptPrompt = (question, history) => [
   'Transcript so far, with speaker labels guessed from pitch:',
   ...history.map(line => `${SPEAKER[line.who]}: ${line.text}`),
   '',
-  `Interviewer's latest line: ${question}`,
+  `Interviewer's latest line: ${question.slice(-MAX_LINE_CHARS)}`,
 ].join('\n');
 
 const CLEAN_ENV = { ...process.env };

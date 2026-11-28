@@ -128,8 +128,9 @@ const GAP = 1400;
 // answers. More costs tokens and time to the first bullet; fewer forgets the thread.
 const HISTORY_LINES = 10;
 
-// One transcript line is cut to this many characters. A recogniser that never heard a
-// pause can hand over a whole monologue, and the prompt must stay small and bounded.
+// Each transcript line and the latest question are cut to this many characters. A
+// recogniser that never heard a pause can hand over a whole monologue, and the prompt
+// must stay small and bounded. The question keeps its end, where the asking usually is.
 const MAX_LINE_CHARS = 2000;
 
 // Speaker tagging guesses who is talking from pitch, because the speech API says nothing
@@ -271,7 +272,7 @@ const transcriptPrompt = (question, history) => [
   'Transcript so far, with speaker labels guessed from pitch:',
   ...history.map(line => `${SPEAKER[line.who]}: ${line.text}`),
   '',
-  `Interviewer's latest line: ${question}`,
+  `Interviewer's latest line: ${question.slice(-MAX_LINE_CHARS)}`,
 ].join('\n');
 
 if (location.search.includes('test')) {
@@ -344,6 +345,13 @@ if (location.search.includes('test')) {
   eq(transcriptPrompt('Why AWS?', [{ who: 'candidate', text: 'I am Soroush' }]),
      "Transcript so far, with speaker labels guessed from pitch:\nCandidate: I am Soroush\n\nInterviewer's latest line: Why AWS?",
      'the prompt is the labelled transcript, then her latest line');
+  // Arrange
+  const monologue = 'a'.repeat(MAX_LINE_CHARS) + ' so why AWS?';
+  // Act
+  const capped = transcriptPrompt(monologue, []);
+  // Assert
+  console.assert(capped.endsWith('a so why AWS?') && capped.length < MAX_LINE_CHARS + 100,
+                 'a long question is cut and keeps its end, where the asking is');
   console.log('tests done');
 }
 
